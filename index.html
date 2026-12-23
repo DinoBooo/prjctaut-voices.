@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PRJCTAUT - Narrator voice comparison (Kokoro)</title>
+<style>
+:root{--bg:#0f1115;--card:#181b22;--line:#2a2f3a;--tx:#eef0f4;--mut:#9aa3b2;--ac:#ffb020;--ok:#3ecf8e;--bad:#ff6b6b}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:16px/1.45 system-ui,sans-serif;padding:14px;max-width:720px;margin-inline:auto}
+h1{font-size:20px;margin:4px 0 2px}h2{font-size:16px;margin:0 0 8px}p{margin:6px 0}.mut{color:var(--mut);font-size:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin:12px 0}
+button{font:inherit;font-weight:600;border:0;border-radius:12px;padding:13px 16px;min-height:48px;background:var(--ac);color:#201500}
+button.sec{background:#2a2f3a;color:var(--tx)}button:disabled{opacity:.45}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}.row>*{flex:1 1 auto}
+select,input[type=text]{font:inherit;width:100%;padding:12px;border-radius:10px;border:1px solid var(--line);background:#10131a;color:var(--tx)}
+.bar{height:12px;border-radius:8px;background:#10131a;overflow:hidden;margin-top:8px}.bar>i{display:block;height:100%;width:0;background:var(--ac)}
+.pill{display:inline-block;padding:2px 9px;border-radius:99px;background:#2a2f3a;font-size:13px;margin-right:6px}
+.ok{color:var(--ok)}.bad{color:var(--bad)}
+.err{border:1px solid var(--bad);background:#2a1618;border-radius:10px;padding:10px;margin-top:8px;font-size:14px;white-space:pre-wrap;word-break:break-word}
+ol.lines{padding-left:20px;margin:6px 0}ol.lines li{margin:3px 0}
+audio{width:100%;margin-top:8px}
+textarea{width:100%;height:150px;background:#10131a;color:var(--mut);border:1px solid var(--line);border-radius:10px;font:12px/1.4 ui-monospace,monospace;padding:8px}
+.v h2 span{color:var(--mut);font-weight:400;font-size:14px}
+</style></head><body>
+<h1>PRJCTAUT narrator voice comparison</h1>
+<p class="mut">Local neural TTS (Kokoro-82M). Everything runs in your browser; nothing is uploaded. Test page only - it is not connected to the video engine.</p>
+
+<div class="card" id="envCard"><h2>1. This phone / browser</h2><div id="env" class="mut">checking...</div>
+<div class="row"><button class="sec" id="btnReach">Check network access</button></div><div id="reach" class="mut"></div></div>
+
+<div class="card"><h2>2. Load the model</h2>
+<p class="mut">First time: downloads about 90 MB (q8) - use Wi-Fi. The browser should keep it for next time (not guaranteed on a phone).</p>
+<label class="mut">Engine</label>
+<select id="device"><option value="wasm" selected>WASM + q8 (default, works everywhere)</option><option value="webgpu">WebGPU + fp32 (optional, ~310 MB download, if supported)</option></select>
+<details class="mut" style="margin-top:8px"><summary>Advanced: library URL override</summary><input type="text" id="modUrl" placeholder="optional https://... kokoro-js ES module URL"></details>
+<div class="row"><button id="btnLoad">Load model</button></div>
+<div class="bar"><i id="loadBar"></i></div><div id="loadTxt" class="mut">not loaded</div><div id="loadErr"></div></div>
+
+<div class="card"><h2>3. The five lines (same for every voice)</h2><ol class="lines" id="lines"></ol>
+<p class="mut">Spoken with a 0.5 s pause between lines, joined into one WAV per voice. The "huss" sound effects are not narrated.</p>
+<div class="row"><button id="btnAll" disabled>Generate all 6 voices</button></div><div id="allTxt" class="mut"></div></div>
+
+<div id="voices"></div>
+
+<div class="card"><h2>Report (send this back to me)</h2>
+<div class="row"><button class="sec" id="btnCopy">Copy report</button></div><textarea id="log" readonly></textarea></div>
+
+<script>/* PRJCTAUT - Kokoro-82M local neural TTS ADAPTER (new file; standalone; no dependency on the video engine).
+ * Runs kokoro-js (Transformers.js + onnxruntime-web) inside a Web Worker so the phone UI stays responsive.
+ * STATUS: written to the published kokoro-js API; the model itself could NOT be run in the build sandbox (no access to the model host).
+ *         Page logic was tested with a stand-in module only. Real Kokoro behaviour must be confirmed on the target phone.
+ * API:   const k = PRJ.Kokoro.create();
+ *        const info = await k.load({device:'wasm'|'webgpu', dtype:'q8'|'fp32', onProgress(p), onLog(s)});
+ *        const {samples, sampleRate} = await k.generate('text', 'af_heart');
+ *        const wavBlob = PRJ.Kokoro.toWavBlob(PRJ.Kokoro.joinWithPauses([a,b,c], 24000, 0.5), 24000);
+ * Voice registry: PRJ.Kokoro.registry maps a ROLE (narrator, CAT, KEVIN ...) to a voice id, so character voices can be added later. */
+(function () {
+  'use strict';
+  const PRJ = (window.PRJ = window.PRJ || {});
+  const MODEL_ID = 'onnx-community/Kokoro-82M-v1.0-ONNX';
+  // Candidate sources for the kokoro-js ES module (tried in order; first that imports wins). Unverified which one works on a given host.
+  const MODULE_URLS = [
+    'https://cdn.jsdelivr.net/npm/kokoro-js@1.2.1/+esm',
+    'https://unpkg.com/kokoro-js@1.2.1/dist/kokoro.web.js',
+    'https://esm.sh/kokoro-js@1.2.1'
+  ];
+  const VOICES = [   // grades are the model author's own estimates of training data quality (VOICES.md), not listening tests
+    { id: 'af_heart',   label: 'Heart',   accent: 'American', gender: 'female', grade: 'A'  },
+    { id: 'af_bella',   label: 'Bella',   accent: 'American', gender: 'female', grade: 'A-' },
+    { id: 'bf_emma',    label: 'Emma',    accent: 'British',  gender: 'female', grade: 'B-' },
+    { id: 'am_michael', label: 'Michael', accent: 'American', gender: 'male',   grade: 'C+' },
+    { id: 'am_fenrir',  label: 'Fenrir',  accent: 'American', gender: 'male',   grade: 'C+' },
+    { id: 'am_puck',    label: 'Puck',    accent: 'American', gender: 'male',   grade: 'C+' }
+  ];
+
+  // ---------- worker (stringified and run from a blob URL) ----------
+  function workerMain() {
+    let tts = null, mod = null;
+    const post = (m, tr) => self.postMessage(m, tr || []);
+    const log = (s) => post({ t: 'log', s: String(s) });
+    async function importFirst(urls, custom) {
+      const list = (custom ? [custom] : []).concat(urls), errs = [];
+      for (const u of list) {
+        try { log('importing ' + u); const m = await import(u); if (m && m.KokoroTTS) { log('module OK: ' + u); return { m, url: u }; } errs.push(u + ': no KokoroTTS export'); }
+        catch (e) { errs.push(u + ': ' + (e && e.message || e)); log('import failed: ' + u + ' -> ' + (e && e.message || e)); }
+      }
+      throw new Error('Could not load the kokoro-js library from any source. ' + errs.join(' | '));
+    }
+    function loadModel(device, dtype, modelId) {
+      return mod.KokoroTTS.from_pretrained(modelId, { dtype, device, progress_callback: (p) => post({ t: 'progress', p }) });
+    }
+    self.onmessage = async (e) => {
+      const m = e.data;
+      try {
+        if (m.t === 'load') {
+          const got = await importFirst(m.urls, m.customUrl); mod = got.m;
+          let device = m.device, dtype = m.dtype, note = '';
+          if (device === 'webgpu') {
+            let ok = false;
+            try { ok = !!(self.navigator && navigator.gpu && await navigator.gpu.requestAdapter()); } catch (_) { ok = false; }
+            if (!ok) { note = 'WebGPU not available here - using WASM q8 instead.'; device = 'wasm'; dtype = 'q8'; log(note); }
+          }
+          try { tts = await loadModel(device, dtype, m.modelId); }
+          catch (err) {
+            if (device === 'webgpu') { note = 'WebGPU load failed (' + (err && err.message || err) + ') - fell back to WASM q8.'; log(note); device = 'wasm'; dtype = 'q8'; tts = await loadModel(device, dtype, m.modelId); }
+            else throw err;
+          }
+          let voices = null; try { voices = tts.voices ? Object.keys(tts.voices) : null; } catch (_) {}
+          post({ t: 'loaded', id: m.id, device, dtype, note, voices, moduleUrl: got.url });
+        } else if (m.t === 'gen') {
+          const a = await tts.generate(m.text, { voice: m.voice });
+          let s = a && (a.audio instanceof Float32Array ? a.audio : a.data instanceof Float32Array ? a.data : null);
+          if (!s) throw new Error('Unexpected audio object from kokoro-js (no Float32Array in .audio/.data).');
+          const copy = new Float32Array(s);
+          post({ t: 'audio', id: m.id, samples: copy, sampleRate: a.sampling_rate || 24000 }, [copy.buffer]);
+        }
+      } catch (err) { post({ t: 'error', id: m.id, name: err && err.name, msg: String((err && err.message) || err) }); }
+    };
+  }
+
+  // ---------- main-thread client ----------
+  function create() {
+    const src = '(' + workerMain.toString() + ')()';
+    const url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+    const w = new Worker(url, { type: 'module' });
+    let nid = 1; const pend = new Map(); let onProgress = null, onLog = null;
+    w.onmessage = (e) => {
+      const m = e.data;
+      if (m.t === 'progress') { onProgress && onProgress(m.p); return; }
+      if (m.t === 'log') { onLog && onLog(m.s); return; }
+      const p = pend.get(m.id); if (!p) return; pend.delete(m.id);
+      if (m.t === 'error') { const er = new Error(m.msg); er.name = m.name || 'Error'; p.rej(er); } else p.res(m);
+    };
+    w.onerror = (e) => { const er = new Error('The background worker failed to start or crashed' + (e.message ? ': ' + e.message : ' (no details - open the page from its https:// address, not as a local file; or the phone ran out of memory)')); for (const p of pend.values()) p.rej(er); pend.clear(); };
+    const call = (msg) => new Promise((res, rej) => { const id = nid++; pend.set(id, { res, rej }); w.postMessage(Object.assign({ id }, msg)); });
+    return {
+      load(o) { o = o || {}; onProgress = o.onProgress || null; onLog = o.onLog || null;
+        return call({ t: 'load', urls: MODULE_URLS, customUrl: o.moduleUrl || '', device: o.device || 'wasm', dtype: o.dtype || 'q8', modelId: o.modelId || MODEL_ID }); },
+      generate(text, voice) { return call({ t: 'gen', text, voice }).then((m) => ({ samples: m.samples, sampleRate: m.sampleRate })); },
+      dispose() { try { w.terminate(); URL.revokeObjectURL(url); } catch (_) {} }
+    };
+  }
+
+  // ---------- audio helpers ----------
+  function joinWithPauses(parts, sampleRate, gapSec) {      // parts: Float32Array[]; returns one Float32Array with silence between parts
+    const gap = Math.round(sampleRate * gapSec); let n = 0; parts.forEach((p, i) => { n += p.length + (i ? gap : 0); });
+    const out = new Float32Array(n); let o = 0; parts.forEach((p, i) => { if (i) o += gap; out.set(p, o); o += p.length; }); return out;
+  }
+  function toWavBlob(samples, sampleRate) {                  // 16-bit PCM mono WAV
+    const n = samples.length, buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
+    const str = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+    str(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); str(8, 'WAVE'); str(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+    v.setUint32(24, sampleRate, true); v.setUint32(28, sampleRate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); str(36, 'data'); v.setUint32(40, n * 2, true);
+    for (let i = 0; i < n; i++) { const s = Math.max(-1, Math.min(1, samples[i])); v.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true); }
+    return new Blob([buf], { type: 'audio/wav' });
+  }
+
+  PRJ.Kokoro = { MODEL_ID, MODULE_URLS, VOICES, registry: { narrator: 'af_heart' }, create, joinWithPauses, toWavBlob };
+})();
+</script>
+<script>
+'use strict';
+const LINES = [
+  'In this town everybody goes out partying. Except me.',
+  'But Saturday is the Town Cup. Last year, forty to zero.',
+  'So I practiced.',
+  'Saturday. The Rockets showed up. My team? Asleep. So I carried us.',
+  'Now in this town everybody practices. Except me.'
+];
+const GAP = 0.5, $ = (i) => document.getElementById(i), K = window.PRJ.Kokoro;
+const logEl = $('log'), t0 = performance.now();
+function log(s) { logEl.value += '[' + ((performance.now() - t0) / 1000).toFixed(1) + 's] ' + s + '\n'; logEl.scrollTop = logEl.scrollHeight; }
+window.addEventListener('error', (e) => log('PAGE ERROR: ' + e.message));
+window.addEventListener('unhandledrejection', (e) => log('UNHANDLED: ' + (e.reason && e.reason.message || e.reason)));
+$('lines').innerHTML = LINES.map((l) => '<li>' + l.replace(/</g, '&lt;') + '</li>').join('');
+function showErr(el, title, e, hint) { el.innerHTML = '<div class="err"><b>' + title + '</b>\n' + String(e && e.message || e).replace(/</g, '&lt;') + (hint ? '\n\nLikely cause: ' + hint : '') + '</div>'; }
+
+// ---- environment ----
+(async () => {
+  const r = [];
+  const add = (k, v, good) => r.push('<span class="pill">' + k + '</span><span class="' + (good === true ? 'ok' : good === false ? 'bad' : '') + '">' + v + '</span>');
+  add('secure context', String(isSecureContext), isSecureContext);
+  add('Web Worker', String(typeof Worker !== 'undefined'), typeof Worker !== 'undefined');
+  add('WebAssembly', String(typeof WebAssembly !== 'undefined'), typeof WebAssembly !== 'undefined');
+  let gpu = false; try { gpu = !!(navigator.gpu && await navigator.gpu.requestAdapter()); } catch (_) {}
+  add('WebGPU', gpu ? 'available' : 'not available', gpu ? true : null);
+  add('cross-origin isolated (multi-thread WASM)', String(self.crossOriginIsolated), null);
+  add('CPU threads', String(navigator.hardwareConcurrency || '?'));
+  add('device memory', navigator.deviceMemory ? '>= ' + navigator.deviceMemory + ' GB' : 'unknown');
+  add('Cache API', 'caches' in self ? 'yes' : 'no', 'caches' in self);
+  try { const s = await navigator.storage.estimate(); add('storage free', ((s.quota - s.usage) / 1e6).toFixed(0) + ' MB'); } catch (_) {}
+  $('env').innerHTML = r.join('<br>'); log('ENV ' + $('env').innerText.replace(/\n/g, ' | ') + ' | UA ' + navigator.userAgent + ' | origin ' + location.origin);
+})();
+$('btnReach').onclick = async () => {
+  const hosts = ['https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/config.json', 'https://cdn.jsdelivr.net/npm/kokoro-js@1.2.1/package.json', 'https://unpkg.com/kokoro-js@1.2.1/package.json'];
+  $('reach').textContent = 'testing...'; const out = [];
+  for (const u of hosts) { let s; try { const x = await fetch(u, { method: 'GET' }); s = x.ok ? 'OK (' + x.status + ')' : 'HTTP ' + x.status; } catch (e) { s = 'BLOCKED/FAILED: ' + e.message; }
+    out.push(new URL(u).host + ' - ' + s); }
+  $('reach').innerHTML = out.map((o) => '<div class="' + (/OK/.test(o) ? 'ok' : 'bad') + '">' + o + '</div>').join('');
+  log('REACH ' + out.join(' | '));
+};
+
+// ---- model loading ----
+let tts = null, loaded = false; const files = {};
+function onProgress(p) {
+  if (!p || !p.file) return; const f = files[p.file] = files[p.file] || { loaded: 0, total: 0 };
+  if (p.status === 'progress' || p.status === 'progress_total') { if (p.total) { f.total = p.total; f.loaded = p.loaded || 0; } }
+  if (p.status === 'done') f.loaded = f.total || f.loaded;
+  let L = 0, T = 0; for (const k in files) { L += files[k].loaded; T += files[k].total; }
+  if (T) { $('loadBar').style.width = Math.min(100, L / T * 100) + '%'; $('loadTxt').textContent = 'downloading ' + (L / 1e6).toFixed(0) + ' / ' + (T / 1e6).toFixed(0) + ' MB  (' + p.file.split('/').pop() + ')'; }
+}
+$('btnLoad').onclick = async () => {
+  $('btnLoad').disabled = true; $('loadErr').innerHTML = ''; $('loadTxt').textContent = 'starting...'; $('loadBar').style.width = '0%'; for (const k in files) delete files[k];
+  const dev = $('device').value; if (tts) tts.dispose(); tts = K.create();
+  try {
+    const info = await tts.load({ device: dev, dtype: dev === 'webgpu' ? 'fp32' : 'q8', moduleUrl: $('modUrl').value.trim(), onProgress, onLog: log });
+    loaded = true; $('loadBar').style.width = '100%';
+    $('loadTxt').innerHTML = '<span class="ok">Model ready</span> - ' + info.device + ' / ' + info.dtype + (info.note ? '<br>' + info.note : '');
+    log('LOADED ' + JSON.stringify({ device: info.device, dtype: info.dtype, note: info.note, module: info.moduleUrl, voices: info.voices && info.voices.length }));
+    if (info.voices) { const miss = K.VOICES.filter((v) => info.voices.indexOf(v.id) < 0).map((v) => v.id); if (miss.length) showErr($('loadErr'), 'Some voices are not in this model:', miss.join(', ')); }
+    try { const ks = await caches.keys(); let n = 0; for (const k of ks) n += (await (await caches.open(k)).keys()).length; log('CACHE keys=' + ks.join(',') + ' entries=' + n); } catch (_) {}
+    $('btnAll').disabled = false; document.querySelectorAll('.gen').forEach((b) => (b.disabled = false));
+  } catch (e) {
+    loaded = false; $('loadTxt').textContent = 'failed'; log('LOAD FAILED: ' + e.message);
+    const m = String(e.message);
+    showErr($('loadErr'), 'Could not load the model.', e,
+      /kokoro-js library|import/i.test(m) ? 'the page could not fetch the kokoro-js library (network blocked, or this host does not allow it). Tap "Check network access".'
+      : /fetch|network|Failed to|load failed|CORS/i.test(m) ? 'the model download was blocked or interrupted (no internet, firewall, or a host that forbids outside connections such as an in-app preview). Open this page from its own HTTPS address in Chrome.'
+      : /memory|allocation|RangeError/i.test(m) ? 'the phone ran out of memory. Close other tabs/apps and try WASM + q8.'
+      : 'see the report below.');
+    $('btnLoad').disabled = false; return;
+  }
+  $('btnLoad').disabled = false;
+};
+
+// ---- voices ----
+const state = {};
+$('voices').innerHTML = K.VOICES.map((v) => '<div class="card v" id="c_' + v.id + '"><h2>' + v.label + ' <span>' + v.id + ' - ' + v.accent + ' ' + v.gender + ' - author grade ' + v.grade + '</span></h2>' +
+  '<div class="row"><button class="gen" data-v="' + v.id + '" disabled>Generate</button></div><div class="mut" id="s_' + v.id + '">not generated</div>' +
+  '<div id="p_' + v.id + '"></div><div id="e_' + v.id + '"></div></div>').join('');
+async function generateVoice(v) {
+  const st = $('s_' + v.id), parts = [], t1 = performance.now(); $('e_' + v.id).innerHTML = ''; $('p_' + v.id).innerHTML = '';
+  try {
+    let sr = 24000;
+    for (let i = 0; i < LINES.length; i++) {
+      st.textContent = 'line ' + (i + 1) + ' of ' + LINES.length + '...'; const a = await tts.generate(LINES[i], v.id); sr = a.sampleRate; parts.push(a.samples);
+      log(v.id + ' line ' + (i + 1) + ': ' + (a.samples.length / sr).toFixed(2) + ' s audio');
+    }
+    const all = K.joinWithPauses(parts, sr, GAP), blob = K.toWavBlob(all, sr), url = URL.createObjectURL(blob);
+    let peak = 0; for (let i = 0; i < all.length; i += 7) peak = Math.max(peak, Math.abs(all[i]));
+    if (peak < 0.01) throw new Error('The audio is silent (peak ' + peak.toFixed(4) + ').');
+    if (state[v.id]) URL.revokeObjectURL(state[v.id]); state[v.id] = url;
+    const dur = all.length / sr, took = (performance.now() - t1) / 1000;
+    st.innerHTML = '<span class="ok">Ready</span> - ' + dur.toFixed(1) + ' s audio, made in ' + took.toFixed(1) + ' s (' + (took / dur).toFixed(2) + 'x real time)';
+    log(v.id + ' DONE dur=' + dur.toFixed(2) + 's took=' + took.toFixed(1) + 's peak=' + peak.toFixed(2));
+    $('p_' + v.id).innerHTML = '<audio controls preload="auto" src="' + url + '"></audio><div class="row"><button class="sec" data-play="' + v.id + '">Play</button><button class="sec" data-replay="' + v.id + '">Replay</button><a download="narrator-' + v.id + '.wav" href="' + url + '"><button class="sec" type="button">Download WAV</button></a></div>';
+    return true;
+  } catch (e) { st.textContent = 'failed'; log(v.id + ' FAILED: ' + e.message); showErr($('e_' + v.id), 'Generation failed for ' + v.id + '.', e, /memory|RangeError|crash/i.test(e.message) ? 'out of memory - close other apps/tabs.' : ''); return false; }
+}
+document.addEventListener('click', async (ev) => {
+  const g = ev.target.closest('.gen'), p = ev.target.closest('[data-play]'), r = ev.target.closest('[data-replay]');
+  if (g && loaded) { g.disabled = true; await generateVoice(K.VOICES.find((v) => v.id === g.dataset.v)); g.disabled = false; g.textContent = 'Regenerate'; }
+  const id = (p || r) && (p || r).dataset[p ? 'play' : 'replay']; if (id) {
+    document.querySelectorAll('audio').forEach((a) => { if (a.closest('#c_' + id) === null) a.pause(); });
+    const a = $('p_' + id).querySelector('audio'); if (a) { if (r) a.currentTime = 0; try { await a.play(); } catch (e) { log('play refused: ' + e.message); } }
+  }
+});
+$('btnAll').onclick = async () => {
+  $('btnAll').disabled = true; let n = 0;
+  for (const v of K.VOICES) { $('allTxt').textContent = 'voice ' + (n + 1) + ' of ' + K.VOICES.length + ': ' + v.id; await generateVoice(v); n++; const b = document.querySelector('.gen[data-v="' + v.id + '"]'); if (b) b.textContent = 'Regenerate'; }
+  $('allTxt').innerHTML = '<span class="ok">Done.</span> Listen to each voice below and tell me your pick.'; $('btnAll').disabled = false;
+};
+$('btnCopy').onclick = async () => { try { await navigator.clipboard.writeText(logEl.value); $('btnCopy').textContent = 'Copied'; } catch (_) { logEl.select(); $('btnCopy').textContent = 'Select the text and copy it manually'; } };
+</script></body></html>
